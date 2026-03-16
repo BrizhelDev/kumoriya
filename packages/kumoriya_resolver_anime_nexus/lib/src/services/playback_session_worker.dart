@@ -334,10 +334,6 @@ final class _NexusPlaybackSessionWorkerRuntime {
   Future<void> initialize() async {
     _log('initialize');
     await _client.connect();
-    // Request an initial manifest token using the master manifest resource
-    // path so the proxy has a warm token for the first request.
-    final resourcePath = Uri.tryParse(_m3u8Url)?.path ?? _m3u8Url;
-    await _client.getManifestToken(resourcePath: resourcePath);
   }
 
   Future<void> run(ReceivePort commandPort) async {
