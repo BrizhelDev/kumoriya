@@ -22,6 +22,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dio/dio.dart';
 import 'package:test/test.dart';
@@ -33,8 +34,8 @@ import 'package:kumoriya_resolver_anime_nexus/src/utils/nexus_constants.dart';
 
 // --- Test episode (use a stable, publicly accessible episode) ---
 const _episodeUrl =
-    'https://anime.nexus/watch/019b9e8f-edf6-71a7-87c5-c45f64297245/'
-    'episode-1-placeholder';
+    'https://anime.nexus/watch/019cdcfe-dc32-7328-9747-0e6ef96dbd06/'
+    'episode-10-c9b0cd86068190028be1';
 
 Dio _buildDio() => Dio(
       BaseOptions(
@@ -180,14 +181,20 @@ void main() {
       );
       print('[4] streamData hlsUrl=${streamData.hlsUrl}');
 
-      // Step 5: Scrape page for attestRef (ref for auth event)
-      final pageData = await NexusPageScraper(dio).scrape(
-        Uri.parse(_episodeUrl),
-        session: session,
-      );
-      print('[5] attestRef=${pageData.attestRef.substring(0, 16)}...');
+      // Step 5: generate client sessionId (UUID v4)
+      final rng = Random.secure();
+      final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      final hex =
+          bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+      final clientSessionId =
+          '${hex.substring(0, 8)}-${hex.substring(8, 12)}'
+          '-${hex.substring(12, 16)}-${hex.substring(16, 20)}'
+          '-${hex.substring(20)}';
+      print('[5] clientSessionId=$clientSessionId');
 
-      // Step 6: Open WebSocket (mirroring scrapper_engine WS connect)
+      // Step 6: Open WebSocket
       final wsUri = Uri(
         scheme: 'wss',
         host: 'prd-socket.anime.nexus',
@@ -213,7 +220,6 @@ void main() {
       );
       print('[6] ✅ WebSocket opened');
 
-      final nsReady = Completer<void>();
       final authed = Completer<String>();
 
       socket.listen(
@@ -223,75 +229,55 @@ void main() {
           print('[ws] $preview');
 
           if (msg.startsWith('0{') || msg == '0') {
-            // Engine.IO OPEN → send Socket.IO namespace connect for /video
-            socket.add('40/video,');
+            // Engine.IO OPEN → send global Socket.IO CONNECT with auth
+            final auth = jsonEncode(<String, Object>{
+              'videoId': streamData.videoId,
+              'fingerprint': session.fingerprint,
+              'm3u8Url': streamData.hlsUrl.toString(),
+              'sessionId': clientSessionId,
+            });
+            socket.add('40$auth');
+            print('[7] sent global CONNECT with auth');
             return;
           }
           if (msg == '2') {
             socket.add('3'); // PING → PONG
             return;
           }
-          if (msg.startsWith('40/video,')) {
-            if (!nsReady.isCompleted) nsReady.complete();
+          // Global CONNECT ACK: 40{...} (not 40/...)
+          if (msg.startsWith('40') && !msg.startsWith('40/')) {
+            if (!authed.isCompleted) authed.complete('AUTHENTICATED');
             return;
           }
-          if (msg.startsWith('42/video,')) {
+          // Global EVENT: 42[...]
+          if (msg.startsWith('42') && !msg.startsWith('42/')) {
             try {
-              final list = jsonDecode(msg.substring('42/video,'.length))
-                  as List<dynamic>;
+              final list = jsonDecode(msg.substring(2)) as List<dynamic>;
               final event = list[0] as String;
-              if (event == 'connected') {
-                if (!authed.isCompleted) authed.complete('AUTHENTICATED');
-              } else if (event == 'authentication-error') {
+              if (event == 'authentication-error') {
                 final m = (list.length > 1 && list[1] is Map)
                     ? (list[1] as Map)['message']?.toString()
                     : 'unknown';
-                if (!authed.isCompleted) {
-                  authed.complete('AUTH_ERROR: $m');
-                }
+                if (!authed.isCompleted) authed.complete('AUTH_ERROR: $m');
               }
             } catch (_) {}
           }
-          if (msg.startsWith('44/video,')) {
-            if (!nsReady.isCompleted) {
-              nsReady.completeError(
-                Exception('Namespace connect error: ${msg.substring(9)}'),
-              );
+          if (msg.startsWith('44') && !msg.startsWith('44/')) {
+            if (!authed.isCompleted) {
+              authed.complete('CONNECT_ERROR: ${msg.substring(2)}');
             }
           }
         },
         onError: (Object e) {
-          if (!nsReady.isCompleted) nsReady.completeError(e);
           if (!authed.isCompleted) authed.complete('SOCKET_ERROR: $e');
         },
         onDone: () {
-          if (!nsReady.isCompleted) {
-            nsReady.completeError(Exception('Socket closed before ns connect'));
-          }
           if (!authed.isCompleted) authed.complete('SOCKET_CLOSED');
         },
       );
 
-      await nsReady.future.timeout(
-        const Duration(seconds: 10),
-        onTimeout: () =>
-            throw Exception('Timeout waiting for /video namespace connect'),
-      );
-      print('[6] ✅ namespace /video connected');
-
-      // Send auth event (same payload as scrapper_engine)
-      final authPayload = jsonEncode(<Object>[
-        'auth',
-        <String, String>{
-          'ref': pageData.attestRef,
-          'fingerprint': session.fingerprint,
-        },
-      ]);
-      socket.add('42/video,$authPayload');
-      print('[7] sent auth event with attestRef');
-
       final result = await authed.future.timeout(
-        const Duration(seconds: 10),
+        const Duration(seconds: 15),
         onTimeout: () => 'TIMEOUT',
       );
       await socket.close();
@@ -301,7 +287,7 @@ void main() {
         result,
         equals('AUTHENTICATED'),
         reason:
-            'WebSocket auth should complete with "connected" event. Got: $result',
+            'WebSocket auth should complete with global CONNECT ACK. Got: $result',
       );
     }, timeout: const Timeout(Duration(seconds: 120)));
   });

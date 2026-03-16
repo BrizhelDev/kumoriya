@@ -42,7 +42,6 @@ final class NexusPlaybackSessionWorker {
     required String fingerprint,
     required String? cookieHeader,
     required String m3u8Url,
-    required String wsRef,
     void Function(String message)? onDebugLog,
   }) async {
     final readyPort = ReceivePort();
@@ -55,7 +54,6 @@ final class NexusPlaybackSessionWorker {
       'fingerprint': fingerprint,
       'cookieHeader': cookieHeader,
       'm3u8Url': m3u8Url,
-      'wsRef': wsRef,
     });
 
     final readyMessage = await readyPort.first.timeout(
@@ -275,7 +273,6 @@ Future<void> _workerMain(Map<String, Object?> args) async {
         fingerprint: args['fingerprint']! as String,
         cookieHeader: args['cookieHeader'] as String?,
         m3u8Url: args['m3u8Url']! as String,
-        wsRef: args['wsRef']! as String,
       );
 
       try {
@@ -316,9 +313,7 @@ final class _NexusPlaybackSessionWorkerRuntime {
     required String fingerprint,
     required String? cookieHeader,
     required String m3u8Url,
-    required String wsRef,
   }) : _eventPort = eventPort,
-       _wsRef = wsRef,
        _m3u8Url = m3u8Url,
        _client = NexusWsClient(
          socketVideoId: socketVideoId,
@@ -331,7 +326,6 @@ final class _NexusPlaybackSessionWorkerRuntime {
        );
 
   final SendPort _eventPort;
-  final String _wsRef;
   final String _m3u8Url;
   final NexusWsClient _client;
 
@@ -339,7 +333,7 @@ final class _NexusPlaybackSessionWorkerRuntime {
 
   Future<void> initialize() async {
     _log('initialize');
-    await _client.connect(wsRef: _wsRef);
+    await _client.connect();
     // Request an initial manifest token using the master manifest resource
     // path so the proxy has a warm token for the first request.
     final resourcePath = Uri.tryParse(_m3u8Url)?.path ?? _m3u8Url;

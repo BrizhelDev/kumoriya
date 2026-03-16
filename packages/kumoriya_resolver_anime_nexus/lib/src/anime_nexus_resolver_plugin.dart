@@ -109,7 +109,6 @@ final class AnimeNexusResolverPlugin implements ResolverPlugin {
             watchUrl: url,
             episodeId: episodeId,
             videoId: streamData.videoId,
-            attestRef: pageData.attestRef,
             browserSession: browserSession,
             cookieHeader: streamData.cookieHeader,
             masterManifestUrl: streamData.hlsUrl,

@@ -33,7 +33,6 @@ final class NexusSignedHlsBuilder {
     required Uri watchUrl,
     required String episodeId,
     required String videoId,
-    required String attestRef,
     required NexusBrowserSession browserSession,
     required String? cookieHeader,
     required Uri masterManifestUrl,
@@ -51,7 +50,6 @@ final class NexusSignedHlsBuilder {
       fingerprint: browserSession.fingerprint,
       cookieHeader: cookieHeader,
       m3u8Url: masterManifestUrl.toString(),
-      wsRef: attestRef,
       onDebugLog: _debugLogSink,
     );
 

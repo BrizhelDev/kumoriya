@@ -26,31 +26,31 @@ final class NexusWsClient {
        _fingerprint = fingerprint,
        _cookieHeader = cookieHeader,
        _m3u8Url = m3u8Url,
+       _sessionId = _generateSessionId(),
        _debugLogSink = onDebugLog;
 
   final String _socketVideoId;
   final String _fingerprint;
   final String? _cookieHeader;
   final String _m3u8Url;
+
+  /// Client-generated UUID v4 used in auth and token requests.
+  final String _sessionId;
+
   final void Function(String message)? _debugLogSink;
 
   WebSocket? _socket;
   StreamSubscription<dynamic>? _subscription;
 
   NexusWsSession? _session;
-  String? _wsRef;
   bool _closed = false;
   bool _needsReconnect = false;
   Completer<void>? _reconnectCompleter;
 
-  /// ACK-based pending token requests.  Each request gets a unique incrementing
-  /// id that is embedded in the Socket.IO packet so the server response can be
-  /// correlated back to the original request.
-  int _ackCounter = 0;
-  final Map<int, Completer<Map<String, dynamic>>> _pendingAcks =
-      <int, Completer<Map<String, dynamic>>>{};
-
-  static const String _namespace = '/video';
+  /// FIFO queue for pending token requests. The server pushes `token` events
+  /// in response to `get-token` emissions; we resolve them in order.
+  final List<Completer<NexusStreamToken>> _pendingTokens =
+      <Completer<NexusStreamToken>>[];
 
   NexusWsSession get session {
     final session = _session;
@@ -62,10 +62,9 @@ final class NexusWsClient {
     return session;
   }
 
-  Future<void> connect({required String wsRef}) async {
-    _log('connect wsRef=$wsRef');
+  Future<void> connect() async {
+    _log('connect sessionId=$_sessionId');
     _closed = false;
-    _wsRef = wsRef;
     await _openAndAuthenticate();
   }
 
@@ -83,7 +82,7 @@ final class NexusWsClient {
   Future<void> refreshSession({bool requestResetStream = false}) async {
     _log('refresh-session requestResetStream=$requestResetStream');
     if (requestResetStream) {
-      _sendNamespacedEvent('reset-stream');
+      _sendEvent('reset-stream');
     }
     _needsReconnect = true;
     await ensureActiveSession(forceReconnect: true);
@@ -94,64 +93,40 @@ final class NexusWsClient {
   // ---------------------------------------------------------------------------
 
   Future<void> _openAndAuthenticate() async {
-    final namespaceReady = Completer<void>();
     final authed = Completer<void>();
 
     _log('_openAndAuthenticate starting');
     _socket = await _openSocket();
     _log('socket opened, setting up listener');
     _subscription = _socket!.listen(
-      (raw) => _onFrame(
-        raw.toString(),
-        namespaceReady: namespaceReady,
-        authed: authed,
-      ),
+      (raw) => _onFrame(raw.toString(), authed: authed),
       onError: (Object error) {
         _log('socket error: $error');
-        if (!namespaceReady.isCompleted) namespaceReady.completeError(error);
         if (!authed.isCompleted) authed.completeError(error);
         _failAllPending(error);
       },
       onDone: () {
         _log('socket done');
-        final wasClosing = _closed;
-        if (wasClosing) {
-          if (!namespaceReady.isCompleted) namespaceReady.complete();
+        if (_closed) {
           if (!authed.isCompleted) authed.complete();
           return;
         }
         const closed = NexusWsException(
           'Anime Nexus WebSocket closed unexpectedly.',
         );
-        if (!namespaceReady.isCompleted) namespaceReady.completeError(closed);
         if (!authed.isCompleted) authed.completeError(closed);
         _failAllPending(closed);
       },
     );
 
-    // Phase 1: Wait for Engine.IO OPEN → then client sends 40/video, (namespace connect)
-    // The namespace connect is sent inside _onFrame when we receive the Engine.IO open.
-    _log('waiting for namespace connect ack');
-    await namespaceReady.future.timeout(
-      const Duration(seconds: 10),
-      onTimeout: () => throw const NexusWsException(
-        'Anime Nexus namespace connect timed out.',
-      ),
-    );
-    _log('namespace connected');
-
-    // Phase 2: Send auth event on /video namespace and wait for "connected" event
-    final authPayload = <String, Object?>{
-      'ref': _wsRef,
-      'fingerprint': _fingerprint,
-    };
-    _log('sending auth event');
-    _sendNamespacedEvent('auth', authPayload);
-
+    // The Socket.IO global CONNECT with auth is sent when we receive the
+    // Engine.IO OPEN frame (inside _onFrame). We wait for the global CONNECT
+    // ACK here, which the server sends once auth is accepted.
+    _log('waiting for auth ack');
     await authed.future.timeout(
       const Duration(seconds: 10),
       onTimeout: () => throw const NexusWsException(
-        'Anime Nexus auth handshake timed out.',
+        'Anime Nexus auth timed out.',
       ),
     );
     _log('authenticated');
@@ -159,30 +134,27 @@ final class NexusWsClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Token requests (ACK-based)
+  // Token requests (event-based, FIFO)
   // ---------------------------------------------------------------------------
 
   Future<NexusStreamToken> getManifestToken({
     required String resourcePath,
   }) {
-    return _getToken(<String, Object?>{
-      'requestType': 'manifest',
-      'resourcePath': resourcePath,
-    });
+    return _getToken('manifest', resourcePath);
   }
 
   Future<NexusStreamToken> getSegmentToken({
     required String resourcePath,
   }) {
-    return _getToken(<String, Object?>{
-      'requestType': 'segment',
-      'resourcePath': resourcePath,
-    });
+    return _getToken('segment', resourcePath);
   }
 
-  Future<NexusStreamToken> _getToken(Map<String, Object?> params) async {
+  Future<NexusStreamToken> _getToken(
+    String requestType,
+    String resourcePath,
+  ) async {
     await ensureActiveSession();
-    _log('getToken requestType=${params['requestType']} resourcePath=${params['resourcePath']}');
+    _log('getToken requestType=$requestType resourcePath=$resourcePath');
 
     final socket = _socket;
     if (socket == null) {
@@ -191,20 +163,22 @@ final class NexusWsClient {
       );
     }
 
-    final ackId = ++_ackCounter;
-    final completer = Completer<Map<String, dynamic>>();
-    _pendingAcks[ackId] = completer;
+    final completer = Completer<NexusStreamToken>();
+    _pendingTokens.add(completer);
 
-    // Send: 42/video,{ackId}["getToken", {requestType, resourcePath}]
-    final payload = jsonEncode(<Object>['getToken', params]);
-    _send('42$_namespace,$ackId$payload');
+    // Send: 42["get-token", {requestType, resourcePath, sessionId}]
+    _sendEvent('get-token', <String, Object?>{
+      'requestType': requestType,
+      'resourcePath': resourcePath,
+      'sessionId': _sessionId,
+    });
 
-    final Map<String, dynamic> responseData;
+    final NexusStreamToken result;
     try {
-      responseData = await completer.future.timeout(
+      result = await completer.future.timeout(
         const Duration(seconds: 30),
         onTimeout: () {
-          _pendingAcks.remove(ackId);
+          _pendingTokens.remove(completer);
           _needsReconnect = true;
           throw const NexusWsException(
             'Anime Nexus getToken timed out (stale channel).',
@@ -212,28 +186,15 @@ final class NexusWsClient {
         },
       );
     } catch (e) {
-      _pendingAcks.remove(ackId);
+      _pendingTokens.remove(completer);
       rethrow;
     }
 
-    if (responseData['error'] != null) {
-      _needsReconnect = true;
-      final code = responseData['code']?.toString() ?? '';
-      final error = responseData['error']?.toString().trim() ?? 'Token request failed.';
-      throw NexusWsException(code.isNotEmpty ? '$error ($code)' : error);
-    }
-
-    final token = NexusStreamToken.fromMap(responseData);
-    if (token.token.trim().isEmpty) {
-      throw const NexusWsException(
-        'Anime Nexus token response did not include a token.',
-      );
-    }
     _log(
-      'getToken success requestType=${params['requestType']} '
-      'token=${token.token.substring(0, min(12, token.token.length))}...',
+      'getToken success requestType=$requestType '
+      'token=${result.token.substring(0, min(12, result.token.length))}...',
     );
-    return token;
+    return result;
   }
 
   // ---------------------------------------------------------------------------
@@ -246,8 +207,11 @@ final class NexusWsClient {
     required double buffered,
   }) async {
     await ensureActiveSession();
-    _log('send-progress currentTime=$currentTime duration=$duration buffered=$buffered');
-    _sendNamespacedEvent('progress', <String, double>{
+    _log(
+      'send-progress currentTime=$currentTime '
+      'duration=$duration buffered=$buffered',
+    );
+    _sendEvent('progress', <String, double>{
       'currentTime': currentTime,
       'duration': duration,
       'buffered': buffered,
@@ -315,19 +279,21 @@ final class NexusWsClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Frame handling (Engine.IO + Socket.IO /video namespace)
+  // Frame handling (Engine.IO + Socket.IO global namespace)
   // ---------------------------------------------------------------------------
 
-  void _onFrame(
-    String message, {
-    required Completer<void> namespaceReady,
-    required Completer<void> authed,
-  }) {
+  void _onFrame(String message, {required Completer<void> authed}) {
     // Engine.IO OPEN: 0{...}
-    // On receiving this, we send the Socket.IO namespace connect for /video.
+    // Respond with Socket.IO global namespace CONNECT carrying auth payload.
     if (message.startsWith('0{') || message == '0') {
-      _log('engine.io open, sending namespace connect');
-      _send('40$_namespace,');
+      _log('engine.io open, sending global CONNECT with auth');
+      final auth = <String, Object?>{
+        'videoId': _socketVideoId,
+        'fingerprint': _fingerprint,
+        'm3u8Url': _m3u8Url,
+        'sessionId': _sessionId,
+      };
+      _send('40${jsonEncode(auth)}');
       return;
     }
 
@@ -340,50 +306,54 @@ final class NexusWsClient {
     // Engine.IO PONG → ignore
     if (message == '3') return;
 
-    // Socket.IO namespace CONNECT ACK for /video: 40/video,{...}
-    if (message.startsWith('40$_namespace,')) {
-      if (!namespaceReady.isCompleted) {
-        _log('namespace connect ack received');
-        namespaceReady.complete();
+    // Socket.IO global CONNECT ACK: starts with '40' but not '40/' (namespace).
+    // Server sends this once auth is accepted → AUTHENTICATED.
+    if (message.startsWith('40') && !message.startsWith('40/')) {
+      if (!authed.isCompleted) {
+        String sid = '';
+        final payload = message.length > 2 ? message.substring(2) : '';
+        if (payload.isNotEmpty) {
+          try {
+            sid =
+                (jsonDecode(payload) as Map<String, dynamic>)['sid']
+                    ?.toString() ??
+                '';
+          } catch (_) {}
+        }
+        _session = NexusWsSession(sessionId: sid, authenticated: true);
+        _log('auth ack, sessionId=$sid');
+        authed.complete();
       }
       return;
     }
 
-    // Socket.IO DISCONNECT for /video: 41/video,
-    if (message.startsWith('41$_namespace,') || message == '41$_namespace') {
-      _log('namespace disconnect');
+    // Socket.IO global DISCONNECT: 41
+    if (message.startsWith('41') && !message.startsWith('41/')) {
+      _log('disconnect');
       _needsReconnect = true;
       return;
     }
 
-    // Socket.IO EVENT on /video: 42/video,[...]
-    if (message.startsWith('42$_namespace,')) {
-      _handleEvent(message.substring('42$_namespace,'.length), authed);
+    // Socket.IO global EVENT: 42[...]
+    if (message.startsWith('42') && !message.startsWith('42/')) {
+      _handleEvent(message.substring(2), authed);
       return;
     }
 
-    // Socket.IO ACK on /video: 43/video,{ackId}[...]
-    if (message.startsWith('43$_namespace,')) {
-      _handleAck(message.substring('43$_namespace,'.length));
-      return;
-    }
-
-    // Socket.IO CONNECT_ERROR on /video: 44/video,{...}
-    if (message.startsWith('44$_namespace,')) {
+    // Socket.IO global CONNECT_ERROR: 44{...}
+    if (message.startsWith('44') && !message.startsWith('44/')) {
       var errorMsg = 'Socket.IO connection error';
-      final payload = message.substring('44$_namespace,'.length);
+      final payload = message.length > 2 ? message.substring(2) : '';
       if (payload.isNotEmpty) {
         try {
-          errorMsg = (jsonDecode(payload) as Map<String, dynamic>)['message']
+          errorMsg =
+              (jsonDecode(payload) as Map<String, dynamic>)['message']
                   ?.toString() ??
               errorMsg;
         } catch (_) {}
       }
       _log('connect-error $errorMsg');
       _needsReconnect = true;
-      if (!namespaceReady.isCompleted) {
-        namespaceReady.completeError(NexusWsException(errorMsg));
-      }
       if (!authed.isCompleted) {
         authed.completeError(NexusWsException(errorMsg));
       }
@@ -398,18 +368,32 @@ final class NexusWsClient {
       final event = list[0] as String;
       final data = list.length > 1 ? list[1] : null;
 
-      if (event == 'connected') {
-        final map = data is Map<String, dynamic>
-            ? data
-            : <String, dynamic>{};
-        _session = NexusWsSession(
-          sessionId: map['sessionId']?.toString() ?? '',
-          authenticated: map['authenticated'] == true,
-          sessionExpiry: (map['sessionExpiry'] as num?)?.toInt() ?? 0,
-        );
-        _log('connected sessionId=${_session!.sessionId}');
-        if (!authed.isCompleted) {
-          authed.complete();
+      if (event == 'token') {
+        // Server pushed a token response. Resolve the oldest pending request.
+        if (_pendingTokens.isEmpty) {
+          _log('received token event but no pending requests');
+          return;
+        }
+        final completer = _pendingTokens.removeAt(0);
+        if (!completer.isCompleted) {
+          final map =
+              data is Map<String, dynamic> ? data : <String, dynamic>{};
+          try {
+            final token = NexusStreamToken.fromMap(map);
+            if (token.token.trim().isEmpty) {
+              completer.completeError(
+                const NexusWsException(
+                  'Anime Nexus token response did not include a token.',
+                ),
+              );
+            } else {
+              completer.complete(token);
+            }
+          } catch (e) {
+            completer.completeError(
+              NexusWsException('Anime Nexus token parse error: $e'),
+            );
+          }
         }
         return;
       }
@@ -420,20 +404,19 @@ final class NexusWsClient {
         return;
       }
 
+      // The server may send authentication-error if the global CONNECT auth
+      // is rejected (e.g. invalid sessionId or stale fingerprint).
       if (event == 'authentication-error') {
-        // If already authenticated (e.g. late duplicate), ignore.
         if (_session?.authenticated == true) return;
-        final message =
+        final msg =
             (data as Map<String, dynamic>?)?['message']?.toString().trim() ??
             'Authentication failed.';
-        _log('authentication-error message=$message');
+        _log('authentication-error message=$msg');
         _needsReconnect = true;
         final error = NexusWsException(
-          'Anime Nexus WebSocket auth failed: $message',
+          'Anime Nexus WebSocket auth failed: $msg',
         );
-        if (!authed.isCompleted) {
-          authed.completeError(error);
-        }
+        if (!authed.isCompleted) authed.completeError(error);
         _failAllPending(error);
         return;
       }
@@ -441,30 +424,6 @@ final class NexusWsClient {
       _log('unhandled-event name=$event');
     } catch (_) {
       return;
-    }
-  }
-
-  /// Handle Socket.IO ACK responses: 43/video,{ackId}[{data}]
-  void _handleAck(String payload) {
-    // Find the first '[' to split ackId from the JSON array.
-    final bracketIndex = payload.indexOf('[');
-    if (bracketIndex <= 0) return;
-
-    final ackId = int.tryParse(payload.substring(0, bracketIndex));
-    if (ackId == null) return;
-
-    final completer = _pendingAcks.remove(ackId);
-    if (completer == null) return;
-
-    try {
-      final list = jsonDecode(payload.substring(bracketIndex)) as List<dynamic>;
-      if (list.isNotEmpty && list[0] is Map) {
-        completer.complete(Map<String, dynamic>.from(list[0] as Map));
-      } else {
-        completer.complete(const <String, dynamic>{});
-      }
-    } catch (error) {
-      completer.completeError(error);
     }
   }
 
@@ -476,21 +435,23 @@ final class NexusWsClient {
     _socket?.add(frame);
   }
 
-  /// Send a Socket.IO event on the /video namespace.
-  void _sendNamespacedEvent(String eventName, [Object? data]) {
+  /// Send a Socket.IO event on the global namespace.
+  void _sendEvent(String eventName, [Object? data]) {
     final payload = data != null
         ? jsonEncode(<Object>[eventName, data])
         : jsonEncode(<Object>[eventName]);
-    _send('42$_namespace,$payload');
+    _send('42$payload');
   }
 
   void _failAllPending(Object error) {
-    for (final completer in _pendingAcks.values) {
+    for (final completer in List<Completer<NexusStreamToken>>.from(
+      _pendingTokens,
+    )) {
       if (!completer.isCompleted) {
         completer.completeError(error);
       }
     }
-    _pendingAcks.clear();
+    _pendingTokens.clear();
   }
 
   // ---------------------------------------------------------------------------
@@ -531,5 +492,21 @@ final class NexusWsClient {
 
   void _log(String message) {
     _debugLogSink?.call('[anime-nexus.ws] $message');
+  }
+
+  // ---------------------------------------------------------------------------
+  // UUID v4 generation
+  // ---------------------------------------------------------------------------
+
+  static String _generateSessionId() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 1
+    final hex =
+        bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}'
+        '-${hex.substring(12, 16)}-${hex.substring(16, 20)}'
+        '-${hex.substring(20)}';
   }
 }
