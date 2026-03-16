@@ -140,21 +140,21 @@ final class NexusWsClient {
   Future<NexusStreamToken> getManifestToken({
     required String resourcePath,
   }) {
-    return _getToken('manifest', resourcePath);
+    return _getToken('get-manifest-token', resourcePath);
   }
 
   Future<NexusStreamToken> getSegmentToken({
     required String resourcePath,
   }) {
-    return _getToken('segment', resourcePath);
+    return _getToken('get-segment-token', resourcePath);
   }
 
   Future<NexusStreamToken> _getToken(
-    String requestType,
+    String eventName,
     String resourcePath,
   ) async {
     await ensureActiveSession();
-    _log('getToken requestType=$requestType resourcePath=$resourcePath');
+    _log('getToken event=$eventName resourcePath=$resourcePath');
 
     final socket = _socket;
     if (socket == null) {
@@ -166,11 +166,9 @@ final class NexusWsClient {
     final completer = Completer<NexusStreamToken>();
     _pendingTokens.add(completer);
 
-    // Send: 42["get-token", {requestType, resourcePath, sessionId}]
-    _sendEvent('get-token', <String, Object?>{
-      'requestType': requestType,
+    // Send: 42["get-manifest-token"|"get-segment-token", {resourcePath}]
+    _sendEvent(eventName, <String, Object?>{
       'resourcePath': resourcePath,
-      'sessionId': _sessionId,
     });
 
     final NexusStreamToken result;
@@ -191,7 +189,7 @@ final class NexusWsClient {
     }
 
     _log(
-      'getToken success requestType=$requestType '
+      'getToken success event=$eventName '
       'token=${result.token.substring(0, min(12, result.token.length))}...',
     );
     return result;
