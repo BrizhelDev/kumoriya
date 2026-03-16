@@ -38,7 +38,7 @@ final class NexusPlaybackSessionWorker {
   bool _closed = false;
 
   static Future<NexusPlaybackSessionWorker> spawn({
-    required String episodeId,
+    required String socketVideoId,
     required String fingerprint,
     required String? cookieHeader,
     required String m3u8Url,
@@ -51,7 +51,7 @@ final class NexusPlaybackSessionWorker {
     final isolate = await Isolate.spawn(_workerMain, <String, Object?>{
       'readyPort': readyPort.sendPort,
       'eventPort': eventPort.sendPort,
-      'episodeId': episodeId,
+      'socketVideoId': socketVideoId,
       'fingerprint': fingerprint,
       'cookieHeader': cookieHeader,
       'm3u8Url': m3u8Url,
@@ -115,40 +115,33 @@ final class NexusPlaybackSessionWorker {
     return sessionId;
   }
 
-  Future<NexusStreamToken> getInitialManifestToken() async {
-    final payload = await _request('getInitialManifestToken');
-    return NexusStreamToken.fromMap(payload);
-  }
-
   Future<NexusStreamToken> getManifestToken({
-    required String manifestPath,
-    required String videoId,
+    required String resourcePath,
   }) async {
     final payload = await _request('getManifestToken', <String, Object?>{
-      'manifestPath': manifestPath,
-      'videoId': videoId,
+      'resourcePath': resourcePath,
     });
     return NexusStreamToken.fromMap(payload);
   }
 
   Future<NexusStreamToken> getSegmentToken({
-    required String variant,
-    required int segmentIndex,
-    required int track,
-    required String videoId,
+    required String resourcePath,
   }) async {
     final payload = await _request('getSegmentToken', <String, Object?>{
-      'variant': variant,
-      'segmentIndex': segmentIndex,
-      'track': track,
-      'videoId': videoId,
+      'resourcePath': resourcePath,
     });
     return NexusStreamToken.fromMap(payload);
   }
 
-  Future<void> sendProgress({required int segmentIndex}) async {
+  Future<void> sendProgress({
+    required double currentTime,
+    required double duration,
+    required double buffered,
+  }) async {
     await _request('sendProgress', <String, Object?>{
-      'segmentIndex': segmentIndex,
+      'currentTime': currentTime,
+      'duration': duration,
+      'buffered': buffered,
     });
   }
 
@@ -212,7 +205,6 @@ final class NexusPlaybackSessionWorker {
       case 'ensureReady':
       case 'refreshSession':
         return const Duration(seconds: 12);
-      case 'getInitialManifestToken':
       case 'getManifestToken':
         return const Duration(seconds: 8);
       case 'getSegmentToken':
@@ -272,44 +264,64 @@ final class NexusPlaybackSessionWorker {
 Future<void> _workerMain(Map<String, Object?> args) async {
   final readyPort = args['readyPort'] as SendPort;
   final eventPort = args['eventPort'] as SendPort;
-  final commandPort = ReceivePort();
 
-  final runtime = _NexusPlaybackSessionWorkerRuntime(
-    eventPort: eventPort,
-    episodeId: args['episodeId']! as String,
-    fingerprint: args['fingerprint']! as String,
-    cookieHeader: args['cookieHeader'] as String?,
-    m3u8Url: args['m3u8Url']! as String,
-    wsRef: args['wsRef']! as String,
+  await runZonedGuarded(
+    () async {
+      final commandPort = ReceivePort();
+
+      final runtime = _NexusPlaybackSessionWorkerRuntime(
+        eventPort: eventPort,
+        socketVideoId: args['socketVideoId']! as String,
+        fingerprint: args['fingerprint']! as String,
+        cookieHeader: args['cookieHeader'] as String?,
+        m3u8Url: args['m3u8Url']! as String,
+        wsRef: args['wsRef']! as String,
+      );
+
+      try {
+        await runtime.initialize();
+        readyPort.send(<String, Object?>{
+          'ok': true,
+          'commandPort': commandPort.sendPort,
+        });
+      } catch (error) {
+        readyPort.send(<String, Object?>{
+          'ok': false,
+          'error': error.toString(),
+        });
+        commandPort.close();
+        return;
+      }
+
+      await runtime.run(commandPort);
+    },
+    (Object error, StackTrace stackTrace) {
+      eventPort.send(<String, Object?>{
+        'kind': 'log',
+        'message':
+            '[anime-nexus.worker] uncaught error=$error stack=$stackTrace',
+      });
+      readyPort.send(<String, Object?>{
+        'ok': false,
+        'error': 'Uncaught worker error: $error',
+      });
+    },
   );
-
-  try {
-    await runtime.initialize();
-    readyPort.send(<String, Object?>{
-      'ok': true,
-      'commandPort': commandPort.sendPort,
-    });
-  } catch (error) {
-    readyPort.send(<String, Object?>{'ok': false, 'error': error.toString()});
-    commandPort.close();
-    return;
-  }
-
-  await runtime.run(commandPort);
 }
 
 final class _NexusPlaybackSessionWorkerRuntime {
   _NexusPlaybackSessionWorkerRuntime({
     required SendPort eventPort,
-    required String episodeId,
+    required String socketVideoId,
     required String fingerprint,
     required String? cookieHeader,
     required String m3u8Url,
     required String wsRef,
   }) : _eventPort = eventPort,
        _wsRef = wsRef,
+       _m3u8Url = m3u8Url,
        _client = NexusWsClient(
-         episodeId: episodeId,
+         socketVideoId: socketVideoId,
          fingerprint: fingerprint,
          cookieHeader: cookieHeader,
          m3u8Url: m3u8Url,
@@ -320,6 +332,7 @@ final class _NexusPlaybackSessionWorkerRuntime {
 
   final SendPort _eventPort;
   final String _wsRef;
+  final String _m3u8Url;
   final NexusWsClient _client;
 
   bool _closed = false;
@@ -327,7 +340,10 @@ final class _NexusPlaybackSessionWorkerRuntime {
   Future<void> initialize() async {
     _log('initialize');
     await _client.connect(wsRef: _wsRef);
-    await _client.getInitialManifestToken();
+    // Request an initial manifest token using the master manifest resource
+    // path so the proxy has a warm token for the first request.
+    final resourcePath = Uri.tryParse(_m3u8Url)?.path ?? _m3u8Url;
+    await _client.getManifestToken(resourcePath: resourcePath);
   }
 
   Future<void> run(ReceivePort commandPort) async {
@@ -344,8 +360,17 @@ final class _NexusPlaybackSessionWorkerRuntime {
         }
 
         final type = command['type']?.toString() ?? '';
+        _log('command type=$type');
+
+        // Token and progress commands can run concurrently — the WS client
+        // uses ACK-based token responses.  Session management commands
+        // must remain sequential because they mutate connection state.
+        if (_isConcurrentSafe(type)) {
+          unawaited(_runConcurrent(id, type, command));
+          continue;
+        }
+
         try {
-          _log('command type=$type');
           final data = await _handleCommand(type, command);
           _eventPort.send(<String, Object?>{
             'id': id,
@@ -373,6 +398,29 @@ final class _NexusPlaybackSessionWorkerRuntime {
     }
   }
 
+  bool _isConcurrentSafe(String type) {
+    return type == 'getSegmentToken' ||
+        type == 'getManifestToken' ||
+        type == 'sendProgress';
+  }
+
+  Future<void> _runConcurrent(
+    int id,
+    String type,
+    Map<String, dynamic> command,
+  ) async {
+    try {
+      final data = await _handleCommand(type, command);
+      _eventPort.send(<String, Object?>{'id': id, 'ok': true, 'data': data});
+    } catch (error) {
+      _eventPort.send(<String, Object?>{
+        'id': id,
+        'ok': false,
+        'error': error.toString(),
+      });
+    }
+  }
+
   Future<Map<String, Object?>> _handleCommand(
     String type,
     Map<String, dynamic> command,
@@ -391,26 +439,21 @@ final class _NexusPlaybackSessionWorkerRuntime {
       case 'getSessionId':
         await _client.ensureActiveSession();
         return <String, Object?>{'sessionId': _client.session.sessionId};
-      case 'getInitialManifestToken':
-        final token = await _client.getInitialManifestToken();
-        return token.toMap();
       case 'getManifestToken':
         final token = await _client.getManifestToken(
-          manifestPath: command['manifestPath']! as String,
-          videoId: command['videoId']! as String,
+          resourcePath: command['resourcePath']! as String,
         );
         return token.toMap();
       case 'getSegmentToken':
         final token = await _client.getSegmentToken(
-          variant: command['variant']! as String,
-          segmentIndex: command['segmentIndex']! as int,
-          track: command['track']! as int,
-          videoId: command['videoId']! as String,
+          resourcePath: command['resourcePath']! as String,
         );
         return token.toMap();
       case 'sendProgress':
         await _client.sendProgress(
-          segmentIndex: command['segmentIndex']! as int,
+          currentTime: (command['currentTime']! as num).toDouble(),
+          duration: (command['duration']! as num).toDouble(),
+          buffered: (command['buffered']! as num).toDouble(),
         );
         return const <String, Object?>{};
       case 'close':

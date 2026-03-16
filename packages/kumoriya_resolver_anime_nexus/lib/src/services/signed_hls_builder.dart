@@ -43,11 +43,11 @@ final class NexusSignedHlsBuilder {
       'manifest=$masterManifestUrl',
     );
 
-    // Worker spawn only depends on parameters already available — run it
-    // in parallel with the master manifest fetch to overlap the isolate
-    // boot + WebSocket connect with the HTTP round-trip.
+    // Worker spawn, master manifest fetch, and CDN edge selection are all
+    // independent — launch them in parallel so the isolate boot + WS connect,
+    // the HTTP round-trip, and the edge API call all overlap.
     final workerFuture = NexusPlaybackSessionWorker.spawn(
-      episodeId: episodeId,
+      socketVideoId: videoId,
       fingerprint: browserSession.fingerprint,
       cookieHeader: cookieHeader,
       m3u8Url: masterManifestUrl.toString(),
@@ -55,13 +55,23 @@ final class NexusSignedHlsBuilder {
       onDebugLog: _debugLogSink,
     );
 
-    final masterResponse = await _dio.get<String>(
+    final manifestFuture = _dio.get<String>(
       masterManifestUrl.toString(),
       options: Options(
         responseType: ResponseType.plain,
         headers: _browserFetchHeaders(),
       ),
     );
+
+    // Use the manifest URL host as a reasonable fallback for edge selection
+    // so we don't have to wait for the manifest response.
+    final edgeFuture = _edgeSelector.candidateHosts(
+      fallbackHost: masterManifestUrl.host.isNotEmpty
+          ? masterManifestUrl.host
+          : Uri.parse(NexusConstants.cdnBase).host,
+    );
+
+    final masterResponse = await manifestFuture;
 
     final masterBody = masterResponse.data?.trim() ?? '';
     if (!masterBody.startsWith('#EXTM3U')) {
@@ -80,12 +90,7 @@ final class NexusSignedHlsBuilder {
       );
     }
 
-    final fallbackHost = masterManifest.streamEntries.first.uri.host.isNotEmpty
-        ? masterManifest.streamEntries.first.uri.host
-        : Uri.parse(NexusConstants.cdnBase).host;
-    final candidateHosts = await _edgeSelector.candidateHosts(
-      fallbackHost: fallbackHost,
-    );
+    final candidateHosts = await edgeFuture;
     _log(
       'build candidate-hosts hosts=${candidateHosts.join(",")} '
       'streams=${masterManifest.streamEntries.length}',
