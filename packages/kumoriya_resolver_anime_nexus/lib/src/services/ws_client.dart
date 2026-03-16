@@ -338,6 +338,28 @@ final class NexusWsClient {
       return;
     }
 
+    // Socket.IO /video namespace CONNECT ACK: 40/video,{...}
+    // Server may auto-join us to /video after global auth.
+    if (message.startsWith('40/video,')) {
+      final payload = message.substring('40/video,'.length);
+      _log('video-ns connect ack payload=$payload');
+      return;
+    }
+
+    // Socket.IO /video namespace DISCONNECT: 41/video,
+    if (message.startsWith('41/video,') || message == '41/video') {
+      _log('video-ns disconnect');
+      _needsReconnect = true;
+      return;
+    }
+
+    // Socket.IO /video namespace EVENT: 42/video,[...]
+    // Token responses arrive here after the server auto-joins us to /video.
+    if (message.startsWith('42/video,')) {
+      _handleEvent(message.substring('42/video,'.length), authed);
+      return;
+    }
+
     // Socket.IO global CONNECT_ERROR: 44{...}
     if (message.startsWith('44') && !message.startsWith('44/')) {
       var errorMsg = 'Socket.IO connection error';
@@ -357,6 +379,9 @@ final class NexusWsClient {
       }
       return;
     }
+
+    // Unhandled frame — log it so we can diagnose protocol surprises.
+    _log('unhandled-frame: ${message.length > 120 ? message.substring(0, 120) : message}');
   }
 
   void _handleEvent(String payload, Completer<void> authed) {
